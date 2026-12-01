@@ -1,0 +1,4 @@
+node_modules/
+*.log
+.opencode/archives/
+.DS_Store

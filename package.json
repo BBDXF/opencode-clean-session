@@ -1,0 +1,20 @@
+{
+  "name": "opencode-clean-session",
+  "version": "0.1.0",
+  "description": "OpenCode plugin: /clean-session — fresh session seeded with a summary, full history archived as Markdown",
+  "type": "module",
+  "main": "src/index.ts",
+  "license": "MIT",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/"
+  },
+  "dependencies": {
+    "@opencode-ai/plugin": "^1.19.6",
+    "@opencode-ai/sdk": "^1.19.6"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.6.0"
+  }
+}
