@@ -26,7 +26,19 @@ Secondary benefits: long contexts also raise cost per turn and degrade answer qu
 
 ## Install (OpenCode 2.x, tested on 2.4.2)
 
-OpenCode 2 loads local plugins from `~/.config/opencode/plugins/` (or `.opencode/plugins/` per project). A plugin directory with a `package.json` `exports` is loaded as a package; `@opencode/plugin` is provided by the host, so no extra install is needed at runtime.
+### Option A: install directly from the git repo (recommended)
+
+```bash
+opencode plugin add github:BBDXF/opencode-clean-session
+opencode service restart
+opencode plugin list    # clean-session  <commit>  github:BBDXF/opencode-clean-session
+```
+
+This adds `"github:BBDXF/opencode-clean-session"` to the `plugin` list in `~/.config/opencode/opencode.json`. Update with `opencode plugin update`, uninstall with `opencode plugin remove`.
+
+### Option B: local clone (for development)
+
+OpenCode 2 loads local plugins from `~/.config/opencode/plugins/` (or `.opencode/plugins/` per project). `@opencode/plugin` is provided by the host, so no extra install is needed at runtime. Don't combine with Option A (the command would register twice).
 
 ```bash
 git clone https://github.com/BBDXF/opencode-clean-session
@@ -67,6 +79,8 @@ TEST_DB=/tmp/opencode/opencode.db npm test   # run against a COPY of the DB
 ## 中文简介
 
 **核心问题:** 超长对话(成千上万次工具调用)会让 OpenCode 会话界面渲染缓慢、卡顿、响应迟钝。`/clean-session` 让新会话只含 **1 条种子消息**,界面立刻变轻;旧的沉重历史转为只含文本(丢弃工具调用)的轻量 Markdown 归档。此外长上下文也会增加成本、降低质量,compaction 又会丢细节。流程:总结当前会话 → 只读读取 opencode.db 并把完整对话(仅用户/助手文本)导出为 `.opencode/archives/` 下的 Markdown → 通过 API 新建会话并注入摘要与归档路径 → 给旧会话加 `[archived]` 前缀。数据库全程只读,写入仅通过官方 API。注意:依赖 DB 表结构,升级 OpenCode 后可能失效(会明确报错)。
+
+**安装:** `opencode plugin add github:BBDXF/opencode-clean-session && opencode service restart`(直接从 git 仓库安装,已在 2.4.2 实测)。
 
 ## License
 
