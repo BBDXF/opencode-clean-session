@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin";
 import { mkdir, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { openReadOnly } from "./db.ts";
@@ -67,10 +68,49 @@ ${file}
 Do not read it up front. Only consult it (grep / read specific sections) when the summary lacks a detail you need.`,
       });
 
-      // 5. Archive the old session via API (fall back to title prefix).
-      // Plugin API's session.update ignores `archived` (verified on 2.4.x), so mark via title prefix.
-      try { await ctx.session.update({ sessionID, title: `[archived] ${x.title || sid}` }); } catch { /* non-fatal */ }
-      return `Clean session created: ${newID}\nArchive: ${file}\nSwitch to it from the session list: "${title}".`;
+      // 5. Mark the old session: ALWAYS both rename ("[archived]" prefix) and archive via API.
+      //    Prompt/command/synthetic writes on an archived session UNARCHIVE it (per API docs), and this
+      //    session is still busy running us, so after the immediate attempt a background task re-asserts
+      //    the archived flag until it sticks.
+      let renameStatus = "ok";
+      try { await ctx.session.update({ sessionID, title: `[archived] ${x.title || sid}` }); }
+      catch (e) { renameStatus = `FAILED (${e instanceof Error ? e.message : e})`; }
+      let archiveStatus = await archiveOnce(sessionID);
+      void keepArchived(sessionID);
+      return [
+        `Clean session created: ${newID}`,
+        `Archive file: ${file}`,
+        `Old session rename "[archived] …": ${renameStatus}`,
+        `Old session archive (PATCH archived:true): ${archiveStatus}`,
+        `Switch to the new session from the session list: "${title}".`,
+      ].join("\n");
+    };
+
+    // The in-process plugin client silently drops `archived` (verified 2.4.x), and the HTTP server needs
+    // credentials a plugin does not have, so call the server's PATCH /api/session/{id} through the
+    // authenticated `opencode api` CLI (same route: {"archived": true}).
+    const cli = (args: string[]) =>
+      new Promise<string>((resolve, reject) =>
+        execFile("opencode", args, { timeout: 30_000 }, (err, out, errOut) => (err ? reject(new Error(errOut || String(err))) : resolve(out))));
+    const isArchived = async (sid: string) => {
+      const out = await cli(["api", "GET", `/api/session/${sid}`]);
+      return Boolean(JSON.parse(out)?.data?.time?.archived);
+    };
+    const archiveOnce = async (sessionID: any): Promise<string> => {
+      try {
+        await cli(["api", "session.update", "-d", JSON.stringify({ archived: true }), "--param", `sessionID=${sessionID}`]);
+        return (await isArchived(sessionID)) ? "ok" : "requested but not yet reflected (will be retried in background)";
+      } catch (e) {
+        return `FAILED (${e instanceof Error ? e.message.slice(0, 200) : e})`;
+      }
+    };
+
+    // Later writes (e.g. our own confirmation message) unarchive the session, so re-assert for a while.
+    const keepArchived = async (sessionID: any) => {
+      for (let i = 0; i < 6; i++) {
+        await sleep(4000);
+        try { if (!(await isArchived(sessionID))) await archiveOnce(sessionID); } catch { /* retry */ }
+      }
     };
 
     await ctx.command.transform((editor) => {
@@ -81,7 +121,7 @@ Do not read it up front. Only consult it (grep / read specific sections) when th
           let msg: string;
           try { msg = await cleanSession(String(sessionID)); }
           catch (e) { msg = `clean-session failed: ${e instanceof Error ? e.message : e}`; }
-          await ctx.session.synthetic({ sessionID, text: msg, resume: false } as any);
+          try { await ctx.session.synthetic({ sessionID, text: msg, resume: false } as any); } catch { /* feedback is best-effort */ }
         },
       });
     });
