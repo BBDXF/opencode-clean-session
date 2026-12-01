@@ -1,37 +1,43 @@
 # opencode-clean-session
 
-A `/clean-session` command for [OpenCode](https://opencode.ai): start a **fresh, lean session seeded with a summary**, while the **full conversation is preserved as a searchable Markdown archive**.
+A `/clean-session` command for [OpenCode](https://opencode.ai) 2.x.
 
-## The problem
+## The headline problem: huge sessions make the UI crawl
 
-- Long sessions bloat the context window, raise cost per turn and degrade answer quality.
-- Built-in compaction shrinks context but **loses detail** — once compacted, the original wording is gone from the model's view.
+An extremely long conversation, with thousands to tens of thousands of tool calls, makes the OpenCode session UI **render slowly, freeze, and respond sluggishly** — every message and tool call has to be loaded and drawn.
 
-`/clean-session` gives you both: a small new context (summary only) and the complete history on disk, which the agent can `grep`/read on demand.
+`/clean-session` fixes this: the **new session starts with just ONE seeded message** (the summary + archive pointer), so the UI is instantly light again. The old, heavy history moves into a **lightweight, text-only Markdown archive** (tool calls and reasoning dropped) that the agent can `grep`/read on demand.
+
+Secondary benefits: long contexts also raise cost per turn and degrade answer quality, and built-in compaction loses detail. You get a small clean context *and* the full conversation preserved on disk.
 
 ## Flow
 
 ```
 /clean-session
    │
-   ├─1─ client.session.summarize(old)         → compaction summary S_last
+   ├─1─ ctx.session.compact(old) + wait       → compaction summary S_last
    ├─2─ open opencode.db READ-ONLY            → extract user/assistant text before S_last
    │      (tool calls, reasoning, subagent sessions dropped)
    ├─3─ write <project>/.opencode/archives/<session_id>_<timestamp>.md
-   ├─4─ client.session.create  → new session
-   │    client.session.prompt(noReply:true)   → S_last + archive path + "consult if needed"
-   └─5─ rename old session "[archived] …"     → prints new session ID, switch to it
+   ├─4─ ctx.session.create  → new session
+   │    ctx.session.prompt(resume:false)      → S_last + archive path + "consult if needed" (queued, no AI reply)
+   └─5─ rename old session "[archived] …"     → reports new session ID, switch to it
 ```
 
-## Install
+## Install (OpenCode 2.x, tested on 2.4.2)
+
+OpenCode 2 loads local plugins from `~/.config/opencode/plugins/` (or `.opencode/plugins/` per project). A plugin directory with a `package.json` `exports` is loaded as a package; `@opencode/plugin` is provided by the host, so no extra install is needed at runtime.
 
 ```bash
 git clone https://github.com/BBDXF/opencode-clean-session
-cd opencode-clean-session && npm install
-mkdir -p ~/.config/opencode/{plugin,command}
-ln -s "$PWD/src/index.ts" ~/.config/opencode/plugin/clean-session.ts   # or reference in opencode.json "plugin"
-cp command/clean-session.md ~/.config/opencode/command/
+cd opencode-clean-session && npm install      # only needed for typechecking/tests
+mkdir -p ~/.config/opencode/plugins
+ln -s "$PWD" ~/.config/opencode/plugins/clean-session
+opencode service restart
+opencode plugin list    # should show clean-session
 ```
+
+The plugin registers both the `/clean-session` command and a `clean_session` tool. (OpenCode 1.x plugins do not run on 2.x; this package targets 2.x only.)
 
 ## Usage
 
@@ -45,9 +51,10 @@ In any session type `/clean-session`. The output shows the new session ID and ar
 
 ## Limitations
 
-- Depends on the OpenCode v2 DB schema (`session_v2`, `session_message`; tested on 2.2.6). The schema is validated at runtime and the tool fails with a clear error if it differs.
-- Needs a model recorded on the session to call summarize; falls back to an existing compaction summary if summarize fails.
-- Archive contains text only (no tool output / reasoning). The v1 SDK has no archive endpoint, so the old session is renamed instead.
+- Depends on the OpenCode v2 DB schema (`session_v2`, `session_message`; tested on 2.2.6 and 2.4.2; assistant text is read from `session_part` when present). The schema is validated at runtime and the tool fails with a clear error if it differs.
+- Compaction runs asynchronously (waits up to 3 min); falls back to an existing compaction summary if compaction fails.
+- The seed message is queued in the new session's inbox and delivered with your first prompt there.
+- Archive contains text only (no tool output / reasoning). The plugin API does not apply the `archived` flag, so the old session is renamed with an `[archived]` prefix instead.
 - Override DB path with `OPENCODE_DB`.
 
 ## Development
@@ -59,7 +66,7 @@ TEST_DB=/tmp/opencode/opencode.db npm test   # run against a COPY of the DB
 
 ## 中文简介
 
-长会话会让上下文膨胀、成本升高、质量下降;而 compaction 会丢失细节。`/clean-session` 会:总结当前会话 → 只读读取 opencode.db 并把完整对话(仅用户/助手文本)导出为 `.opencode/archives/` 下的 Markdown → 通过 API 新建会话并注入摘要与归档路径 → 给旧会话加 `[archived]` 前缀。数据库全程只读,写入仅通过官方 API。注意:依赖 DB 表结构,升级 OpenCode 后可能失效(会明确报错)。
+**核心问题:** 超长对话(成千上万次工具调用)会让 OpenCode 会话界面渲染缓慢、卡顿、响应迟钝。`/clean-session` 让新会话只含 **1 条种子消息**,界面立刻变轻;旧的沉重历史转为只含文本(丢弃工具调用)的轻量 Markdown 归档。此外长上下文也会增加成本、降低质量,compaction 又会丢细节。流程:总结当前会话 → 只读读取 opencode.db 并把完整对话(仅用户/助手文本)导出为 `.opencode/archives/` 下的 Markdown → 通过 API 新建会话并注入摘要与归档路径 → 给旧会话加 `[archived]` 前缀。数据库全程只读,写入仅通过官方 API。注意:依赖 DB 表结构,升级 OpenCode 后可能失效(会明确报错)。
 
 ## License
 

@@ -38,11 +38,21 @@ export function extractSession(db: ReadDb, sessionID: string): Extracted {
   const m = parse(s.model);
   const comp = db.all(
     "SELECT seq, data FROM session_message WHERE session_id = ? AND type = 'compaction' ORDER BY seq DESC LIMIT 1", sessionID)[0];
+  const compData = comp ? parse(comp.data) : null;
   const compSeq = comp ? Number(comp.seq) : null;
-  const summary: string | null = comp ? (parse(comp.data)?.summary ?? null) : null;
+  const summary: string | null = compData && typeof compData.summary === "string" && compData.summary.trim() ? compData.summary : null;
+  // OpenCode >= 2.4 stores assistant parts in session_part; older rows inline them in data.content.
+  const hasParts = db.all("PRAGMA table_info(session_part)").length > 0;
+  const partText = new Map<string, string[]>();
+  if (hasParts) {
+    for (const p of db.all("SELECT message_id, data FROM session_part WHERE session_id = ? AND type = 'text' ORDER BY message_id, ordinal", sessionID)) {
+      const t = parse(p.data)?.text;
+      if (typeof t === "string") (partText.get(String(p.message_id)) ?? partText.set(String(p.message_id), []).get(String(p.message_id))!).push(t);
+    }
+  }
 
   const rows = db.all(
-    `SELECT type, time_created, data FROM session_message
+    `SELECT id, type, time_created, data FROM session_message
      WHERE session_id = ? AND type IN ('user','assistant') ${compSeq !== null ? "AND seq < ?" : ""}
      ORDER BY seq ASC`,
     ...(compSeq !== null ? [sessionID, compSeq] : [sessionID]));
@@ -53,6 +63,7 @@ export function extractSession(db: ReadDb, sessionID: string): Extracted {
     if (!d) continue;
     let text = "";
     if (r.type === "user") text = typeof d.text === "string" ? d.text : "";
+    else if (partText.has(String(r.id))) text = partText.get(String(r.id))!.join("\n\n");
     else if (Array.isArray(d.content)) {
       // keep only plain text parts; drop tool / reasoning / anything else
       text = d.content.filter((p: any) => p?.type === "text" && typeof p.text === "string").map((p: any) => p.text).join("\n\n");

@@ -1,81 +1,98 @@
-import type { Plugin } from "@opencode-ai/plugin";
-import { tool } from "@opencode-ai/plugin";
+import { Plugin } from "@opencode/plugin";
 import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { openReadOnly } from "./db.ts";
-import { extractSession, renderMarkdown } from "./archive.ts";
+import { extractSession, renderMarkdown, type Extracted } from "./archive.ts";
 
-const DB_PATH = process.env.OPENCODE_DB ?? join(process.env.XDG_DATA_HOME ?? join(homedir(), ".local/share"), "opencode", "opencode.db");
+const DB_PATH =
+  process.env.OPENCODE_DB ??
+  join(process.env.XDG_DATA_HOME ?? join(homedir(), ".local/share"), "opencode", "opencode.db");
 
-export const CleanSessionPlugin: Plugin = async ({ client, directory }) => ({
-  tool: {
-    clean_session: tool({
-      description: "Summarize the current session, archive its full history to Markdown, and create a fresh session seeded with the summary.",
-      args: {},
-      async execute(_args, ctx) {
-        const sid = ctx.sessionID;
-        const dir = ctx.directory || directory;
-        const read = async () => {
-          const db = await openReadOnly(DB_PATH); // read-only: never written
-          try { return extractSession(db, sid); } finally { db.close(); }
-        };
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-        // 1. Make sure a fresh compaction summary exists.
-        let x = await read();
-        const before = x.compactionSeq;
-        if (x.model) {
-          try {
-            await client.session.summarize({ path: { id: sid }, query: { directory: dir }, body: x.model, throwOnError: true });
-            x = await read();
-          } catch (e) {
-            if (x.summary === null) throw new Error(`Summarize failed and no earlier summary exists: ${e}`);
-          }
-        } else if (x.summary === null) {
-          throw new Error("No model recorded for this session; cannot summarize.");
+async function read(sid: string): Promise<Extracted> {
+  const db = await openReadOnly(DB_PATH); // read-only: never written
+  try { return extractSession(db, sid); } finally { db.close(); }
+}
+
+export default Plugin.define({
+  id: "clean-session",
+  async setup(ctx) {
+    const cleanSession = async (sid: string): Promise<string> => {
+      const sessionID = sid as any;
+      const info: any = await ctx.session.get({ sessionID });
+      const dir: string = info.directory ?? ctx.location.directory;
+
+      // 1. Fresh compaction summary (async in v2: wait for a new compaction message to appear).
+      let x = await read(sid);
+      const before = x.compactionSeq ?? -1;
+      try {
+        await ctx.session.compact({ sessionID, delivery: "queue" } as any);
+        const deadline = Date.now() + 180_000;
+        while (Date.now() < deadline) {
+          await sleep(1500);
+          x = await read(sid);
+          if ((x.compactionSeq ?? -1) > before && x.summary !== null) break;
         }
-        if (x.summary === null) throw new Error("No compaction summary found after summarize.");
-        void before;
+      } catch (e) {
+        if (x.summary === null) throw new Error(`Compaction failed and no earlier summary exists: ${e}`);
+      }
+      if (x.summary === null) throw new Error("No compaction summary available (session too short to compact?).");
 
-        // 3. Archive
-        const archDir = join(dir, ".opencode", "archives");
-        await mkdir(archDir, { recursive: true });
-        const ts = new Date().toISOString().replace(/[:.]/g, "-");
-        const file = join(archDir, `${sid}_${ts}.md`);
-        await writeFile(file, renderMarkdown(sid, x), "utf8");
+      // 3. Archive
+      const archDir = join(dir, ".opencode", "archives");
+      await mkdir(archDir, { recursive: true });
+      const ts = new Date().toISOString().replace(/[:.]/g, "-");
+      const file = join(archDir, `${sid}_${ts}.md`);
+      await writeFile(file, renderMarkdown(sid, x), "utf8");
 
-        // 4. New session + seed message (no AI reply)
-        const created = await client.session.create({
-          query: { directory: dir }, body: { title: `${x.title || "Session"} (clean)` }, throwOnError: true,
-        });
-        const newID = (created as any).data.id as string;
-        await client.session.prompt({
-          path: { id: newID }, query: { directory: dir }, throwOnError: true,
-          body: {
-            noReply: true,
-            parts: [{ type: "text", text:
+      // 4. New session in the same directory + one seed message, no model reply (resume:false)
+      const title = `${x.title || "Session"} (clean)`;
+      const created: any = await ctx.session.create({ title, location: { directory: dir } } as any);
+      const newID = created.id as string;
+      await ctx.session.prompt({
+        sessionID: newID as any,
+        resume: false,
+        text:
 `This is a clean continuation of a previous session (${sid}).
 
 ## Summary of previous work
 ${x.summary}
 
 ## Full history archive
-The complete earlier conversation (user/assistant text) is saved at:
+The complete earlier conversation (user/assistant text only) is saved at:
 ${file}
 
-Do not read it up front. Only consult it (grep / read specific sections) when the summary lacks a detail you need.` }],
-          },
-        });
+Do not read it up front. Only consult it (grep / read specific sections) when the summary lacks a detail you need.`,
+      });
 
-        // 5. Mark old session (API has no archive endpoint in v1 SDK -> rename)
-        try {
-          await client.session.update({ path: { id: sid }, query: { directory: dir }, body: { title: `[archived] ${x.title || sid}` } });
-        } catch { /* non-fatal */ }
+      // 5. Archive the old session via API (fall back to title prefix).
+      // Plugin API's session.update ignores `archived` (verified on 2.4.x), so mark via title prefix.
+      try { await ctx.session.update({ sessionID, title: `[archived] ${x.title || sid}` }); } catch { /* non-fatal */ }
+      return `Clean session created: ${newID}\nArchive: ${file}\nSwitch to it from the session list: "${title}".`;
+    };
 
-        return `Clean session created: ${newID}\nArchive: ${file}\nSwitch to it with the session list (/sessions) and pick "${x.title || "Session"} (clean)".`;
-      },
-    }),
+    await ctx.command.transform((editor) => {
+      editor.add({
+        name: "clean-session",
+        description: "Archive this session to Markdown and start a fresh one seeded with a summary",
+        execute: async ({ sessionID }) => {
+          let msg: string;
+          try { msg = await cleanSession(String(sessionID)); }
+          catch (e) { msg = `clean-session failed: ${e instanceof Error ? e.message : e}`; }
+          await ctx.session.synthetic({ sessionID, text: msg, resume: false } as any);
+        },
+      });
+    });
+
+    await ctx.tool.transform((editor) => {
+      editor.add({
+        name: "clean_session",
+        description: "Summarize the current session, archive its history to Markdown and create a fresh session seeded with the summary.",
+        input: { type: "object", properties: {}, additionalProperties: false },
+        execute: async (_input: unknown, context: any) => ({ content: await cleanSession(String(context.sessionID)) }),
+      } as any);
+    });
   },
 });
-
-export default CleanSessionPlugin;
